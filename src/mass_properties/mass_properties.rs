@@ -212,7 +212,26 @@ impl MassProperties {
     /// values and principal inertia frame.
     #[cfg(feature = "dim3")]
     pub fn with_inertia_matrix(local_com: Vector, mass: Real, inertia: Matrix) -> Self {
-        let mut eigen = inertia.symmetric_eigen();
+        // Normalize the tensor so the eigensolver's absolute cutoff for finding eigenvectors
+        // is relative to the tensor's magnitude. Scaling preserves the principal axes.
+        let scale = inertia
+            .x_axis
+            .abs()
+            .max(inertia.y_axis.abs())
+            .max(inertia.z_axis.abs())
+            .max_element();
+        let scale = if scale > 0.0 && scale.is_finite() {
+            scale
+        } else {
+            1.0
+        };
+        let mut eigen = (inertia / scale).symmetric_eigen();
+        // Keep the exact diagonal moments, including any too small to survive normalization.
+        if inertia.y_axis.x == 0.0 && inertia.z_axis.x == 0.0 && inertia.z_axis.y == 0.0 {
+            eigen.eigenvalues = inertia.symmetric_eigenvalues();
+        } else {
+            eigen.eigenvalues *= scale;
+        }
         if eigen.eigenvectors.determinant() < 0.0 {
             eigen.eigenvectors.swap_cols(1, 2);
             eigen.eigenvalues.as_mut().swap(1, 2);
@@ -630,12 +649,102 @@ impl approx::RelativeEq for MassProperties {
 #[cfg(test)]
 mod test {
     use super::MassProperties;
-    #[cfg(feature = "dim3")]
-    use crate::math::Rotation;
     use crate::math::{AngVector, Vector};
+    #[cfg(feature = "dim3")]
+    use crate::math::{Matrix, Real, Rotation};
     use crate::shape::{Ball, Capsule, Shape};
     use approx::assert_relative_eq;
     use num::Zero;
+
+    #[cfg(all(feature = "dim3", feature = "alloc"))]
+    fn check_small_compound_inertia(parts: [(Vector, Real); 2], density: Real) {
+        use crate::math::Pose;
+        use crate::shape::SharedShape;
+
+        // Compute the reference at 1x from the cuboid formula and the parallel-axis theorem.
+        let masses = parts.map(|(h, _)| 8.0 * h.x * h.y * h.z * density);
+        let com_z = (masses[0] * parts[0].1 + masses[1] * parts[1].1) / (masses[0] + masses[1]);
+        let mut roll = 0.0;
+        let mut transverse = 0.0;
+        for ((h, z), mass) in parts.into_iter().zip(masses) {
+            roll += mass * (h.x * h.x + h.y * h.y) / 3.0;
+            transverse += mass * ((h.y * h.y + h.z * h.z) / 3.0 + (z - com_z).powi(2));
+        }
+
+        for scale in [1.0, 0.1, 10.0] {
+            let shapes = parts.map(|(h, z)| {
+                (
+                    Pose::translation(0.0, 0.0, z * scale),
+                    SharedShape::cuboid(h.x * scale, h.y * scale, h.z * scale),
+                )
+            });
+            let props = MassProperties::from_compound(density, &shapes);
+            let expected = Vector::new(roll, transverse, transverse) * scale.powi(5);
+            assert_relative_eq!(
+                props.principal_inertia() / expected,
+                Vector::ONE,
+                epsilon = 32.0 * Real::EPSILON
+            );
+
+            // The roll axis is unique up to sign. The transverse plane has equal moments.
+            let roll_axis = props.principal_inertia_local_frame * Vector::X;
+            assert!(
+                roll_axis.abs().abs_diff_eq(Vector::Z, 32.0 * Real::EPSILON),
+                "the roll axis at {scale}x was {roll_axis:?}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "dim3", feature = "alloc"))]
+    #[test]
+    fn small_two_box_compound_inertia() {
+        let h = Vector::new(0.0015, 0.0015, 0.02);
+        check_small_compound_inertia([(h, 0.02), (h, -0.02)], 1000.0);
+    }
+
+    #[cfg(all(feature = "dim3", feature = "alloc"))]
+    #[test]
+    fn small_nail_compound_inertia() {
+        let head = Vector::new(0.004, 0.004, 0.0005);
+        let shank = Vector::new(0.0015, 0.0015, 0.0375);
+        let density = 0.005 / (8.0 * (head.x * head.y * head.z + shank.x * shank.y * shank.z));
+        check_small_compound_inertia([(head, 0.0005), (shank, 0.0425)], density);
+    }
+
+    #[cfg(feature = "dim3")]
+    #[test]
+    fn small_rotated_inertia_matrix() {
+        let frame = Matrix::from_quat(Rotation::from_rotation_y(0.6));
+        let expected = Vector::new(1.0, 2.0, 3.0);
+        let inertia = frame * Matrix::from_diagonal(expected) * frame.transpose();
+
+        for scale in [1.0e-12, 1.0, 1.0e12] {
+            let props = MassProperties::with_inertia_matrix(Vector::ZERO, 1.0, inertia * scale);
+            assert_relative_eq!(
+                props.principal_inertia() / scale,
+                expected,
+                epsilon = 32.0 * Real::EPSILON
+            );
+            assert_relative_eq!(
+                props.reconstruct_inertia_matrix() / scale,
+                inertia,
+                epsilon = 32.0 * Real::EPSILON
+            );
+        }
+    }
+
+    #[cfg(feature = "dim3")]
+    #[test]
+    fn diagonal_inertia_with_widely_separated_moments() {
+        let principal = Vector::new(Real::MIN_POSITIVE, Real::MAX.sqrt(), Real::MAX.sqrt());
+        let inertia = Matrix::from_diagonal(Vector::new(principal.y, principal.z, principal.x));
+        let props = MassProperties::with_inertia_matrix(Vector::ZERO, 1.0, inertia);
+        assert_relative_eq!(
+            props.principal_inertia() / principal,
+            Vector::ONE,
+            epsilon = Real::EPSILON
+        );
+    }
 
     #[test]
     fn mass_properties_add_partial_zero() {
