@@ -156,13 +156,16 @@ impl Face {
         let p2 = &vertices[self.pts[(opp_pt_id + 2) % 3]].point;
         let pt = &vertices[point].point;
 
-        // NOTE: it is important that we return true for the case where
-        // the dot product is zero. This is because degenerate faces will
-        // have a zero normal, causing the dot product to be zero.
-        // So return true for these case will let us skip the triangle
-        // during silhouette computation.
-        (*pt - *p0).dot(self.normal) >= -gjk::eps_tol()
-            || Triangle::new(*p1, *p2, *pt).is_affinely_dependent()
+        // A degenerate face has a zero normal and must be removed from the silhouette.
+        let eps = gjk::eps_tol();
+        let edge = *p2 - *p1;
+
+        // A horizon edge can form a new face if the support point is far enough
+        // from its line. The cross product measures area, so scale the squared
+        // distance tolerance by the squared edge length. An absolute area cutoff
+        // can erase valid faces and leave EPA without a horizon on small shapes.
+        (*pt - *p0).dot(self.normal) >= -eps
+            || edge.cross(*pt - *p1).length_squared() <= eps * eps * edge.length_squared()
     }
 }
 
@@ -579,7 +582,6 @@ impl EPA {
         let mut niter = 0;
         let mut max_dist = Real::max_value();
         let mut best_face_id = *self.heap.peek()?;
-        let mut old_dist = 0.0;
 
         /*
          * Run the expansion.
@@ -605,17 +607,13 @@ impl EPA {
 
             let curr_dist = -face_id.neg_dist;
 
-            if max_dist - curr_dist < _eps_tol ||
-                // Accept the intersection as the algorithm is stuck and no new points will be found
-                // This happens because of numerical stability issue
-                ((curr_dist - old_dist).abs() < _eps && candidate_max_dist < max_dist)
-            {
-                let best_face = &self.faces[best_face_id.id];
-                let points = best_face.closest_points(&self.vertices);
-                return Some((points.0, points.1, best_face.normal));
+            if max_dist - curr_dist < _eps_tol {
+                // The current face gives the lower bound used in the convergence test.
+                // The face that supplied the best support bound may be an older inner
+                // face whose witnesses are still far from the CSO boundary.
+                let points = face.closest_points(&self.vertices);
+                return Some((points.0, points.1, face.normal));
             }
-
-            old_dist = curr_dist;
 
             self.faces[face_id.id].deleted = true;
 
